@@ -42,6 +42,7 @@ Cost per run:
 
 - Small windows and two models. This test was not repeated on full windows.
 - The win comes from the combination. A skill that asks for exact tool-output values and `old -> new` pairs matters most. The floor and pointer alone (F) help little.
+- Every run with the hook on this page used the earlier nudge schedule: a first nudge at 75% of the compaction point (or half the window), two more, each 2% of the window (at least 6,000 tokens) later, and none after that. By those formulas, compaction at about 67k and 45k put the last nudge about 5k tokens before it. The current schedule ([Nudge timing before compaction](#nudge-timing-before-compaction)) was not run through these tests.
 - B was partly disadvantaged in Claude Code. The transcript guard blocked four of its handoff writes, and B compacted more often (6.75 vs about 4.3 per run).
 
 ## Clearing instead of compacting
@@ -229,6 +230,31 @@ Synthetic document sets with known answers: 40 documents (about 150k tokens, 40 
 - Asking for delegation in the task prompt (Sonnet) cost 7% less (p=0.03) on the 40- and 80-document tasks.
 - In 17 of the 156 Claude Code runs the agent scheduled a reminder to check on its subagents and did not cancel it after finishing. A non-interactive run then waits 4 to 20 minutes and spends one more turn on an expired cache. Leaving those turns out moves the 24-pair result from -6% to -8% (Sonnet: +1% to -2%). Wall times are not compared for that reason.
 - Codex delegated in 24 of 24 runs with the line and none without, with the same quality. Without the line Codex read the documents through scripts, so they never entered its context. With it, uncached input tokens rose about 11 times on 40 documents, 21 times on 80 and 41% on 8. With reads capped, uncached input was flat (-2%) and cached input rose 25%. The line is not recommended for Codex.
+
+## Nudge timing before compaction
+
+Measured on 2026-11-30 from the transcripts of 44 real Claude Code sessions of the previous 20 days: 64 automatic compactions at the limit and 222 nudges, most on a 1M window that compacts at 30% (294k). This is a reading of everyday sessions, not a controlled test.
+
+With the earlier schedule the nudges stopped after the third. On that window they came at 220k, 241k and 261k, and the last one was a median 32.6k tokens and 21 minutes before the compaction (51 minutes at the 90th percentile). By the same formulas the stretch without a nudge was 55k tokens on a 200k window and 427k on a 1M window, each at its default compaction point.
+
+| | Median | p75 | p90 | p95 |
+|---|---|---|---|---|
+| Tokens a refresh adds until the handoff is written (205 refreshes) | 3.8k | 5.4k | 8.4k | 14.1k |
+| Context growth between two replies, within 40k tokens of the compaction | 0.9k | 1.7k | 3.2k | 4.1k |
+
+The schedule now ends 12,000 tokens before the compaction point, so a 90th-percentile refresh still fits after a 90th-percentile step. Up to three nudges are spread evenly from the first one to that point, never closer than 2% of the window (at least 6,000 tokens):
+
+| Window, compaction point | Nudges at | Count |
+|---|---|---|
+| 200k, 30% (54k) | 42k | 1 |
+| 200k, default (167k) | 100k, 127.5k, 155k | 3 |
+| 1M, 30% (294k) | 220.5k, 251.25k, 282k | 3 |
+| 1M, default (967k) | 500k, 727.5k, 955k | 3 |
+
+- Within 6,000 tokens of the compaction point the hook asks for no rewrite. The only two nudges that arrived that late, both with under 1k tokens left, led to no write.
+- 23 more compactions happened while the session was idle and 27 were manual. Those can come at any fill, so the nudges in between are spread evenly instead of kept near the end.
+- In 2 of 39 cycles the compaction came 72k and 246k tokens later than the hook expected. More than 6,000 tokens past the expected point the hook can nudge again.
+- Not measured: how often the last nudge now leads to a finished write, and the tests above with this schedule. With compaction at 67k and 45k it gives one nudge, at 55k and 33k.
 
 ## End-to-end check
 

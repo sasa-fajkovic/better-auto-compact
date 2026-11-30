@@ -10,7 +10,8 @@ work ──► context reaches 75% of the compaction point
           ▼
         agent writes .agent-handoff/<session>/HANDOFF.md
         (exact values, including tool output and old -> new)
-          │
+          │ hook asks for a refresh as the context grows,
+          │ the last time 12k tokens before the compaction point
           ▼
         harness compacts as usual (installer defaults: Claude ~30%, Codex 40% of the window)
           │ hook saves floor.md: your messages + git state
@@ -66,7 +67,7 @@ To change managed thresholds independently, rerun `python3 install.py install --
 
 `python3 install.py status` shows where Claude Code compacts for each model. It warns when the percentage is set together with a compaction window smaller than the model's full window: the percentage then applies to that window, so a 500k window compacts at about 144k.
 
-It edits files in place without making backups; a rerun that changes nothing leaves them untouched. Your other settings and hooks are left as they are. Existing compaction limits are respected: the soft threshold is never above 75% of the point where the harness compacts.
+It edits files in place without making backups; a rerun that changes nothing leaves them untouched. Your other settings and hooks are left as they are. Existing compaction limits are respected: the first nudge is never above 75% of the point where the harness compacts, unless there is room for only one, which comes 12k tokens before it.
 
 In each project, the hook writes `.agent-handoff/<session>/` in the directory the session started in (its git root, from `CLAUDE_PROJECT_DIR` or the first directory in the transcript), even when the agent later `cd`s elsewhere, and adds `.agent-handoff/` to `.git/info/exclude`, so nothing gets committed.
 
@@ -77,9 +78,11 @@ Optional `config.json` next to the installed hook script:
 | Key | Default | Meaning |
 |---|---|---|
 | `soft_percent` | `50` | Nudge when the context reaches this percent of the window |
-| `hard_ratio` | `0.75` | Never nudge later than this fraction of the harness's compaction point |
-| `soft_tokens` | none | Fixed nudge point in tokens, overrides both of the above |
-| `band_percent` | `2` | After the first nudge, ask for a refresh every this many percent of the window (up to 2 times); appending to the handoff does not count as a refresh |
+| `hard_ratio` | `0.75` | Where several nudges fit, the first comes no later than this fraction of the harness's compaction point |
+| `soft_tokens` | none | Fixed point for the first nudge in tokens, overrides both of the above |
+| `margin_tokens` | `12000` | The last nudge comes this many tokens before the compaction point, so the rewrite usually still fits. Within half of it the hook asks for no rewrite |
+| `max_bands` | `3` | Most nudges between two compactions. After the first one they ask for a refresh at evenly spaced points up to the last one; appending to the handoff does not count as a refresh |
+| `band_percent` | `2` | Smallest distance between two nudges, in percent of the window (at least 6,000 tokens). Where fewer fit, fewer are sent; where not even two fit, only the last one |
 | `max_handoff_bytes` | `8192` | Ask for a rewrite when `HANDOFF.md` grows past this size, once each time it does |
 | `max_stop_blocks` | `2` | How often the agent may be held at the end of a turn to write the handoff after a nudge it did not act on |
 | `claude_window_tokens` | detected | Claude Code window size, if detection is wrong for your model |
@@ -118,6 +121,7 @@ This removes the hooks, the skill and the threshold and window values it added.
 
 - Subagents are not asked to write handoffs, and their own compactions are left alone. Claude Code reports a subagent's compaction like the main session's, so the hook tells them apart by recent subagent activity and the main session's fill.
 - In Claude Code's plan mode the edit tools can only change the plan file, so writing `HANDOFF.md` that way is refused; in tests the agent either used a shell command or went on without it, and plans were not worse ([details](docs/experiments.md#planning-past-the-compaction-point)).
+- The last nudge comes 12k tokens before the compaction point, so what happens after it is not in the handoff; `floor.md` still keeps your messages. If the context jumps from below that point to within 6k tokens of the compaction point in one step, the last nudge is skipped. With a low compaction point there is room for that one nudge only: at 42k on a 200k window that compacts at 30% ([details](docs/experiments.md#nudge-timing-before-compaction)).
 - A handoff cannot hold every detail whose relevance shows up only later. In the planning test such values were missing from the handoff, and the task forbade searching, so two Codex runs lost most of them. In the 24 reruns that allowed searching, every run found all 32 again by searching the files ([details](docs/experiments.md#values-that-matter-only-after-a-compaction)).
 - The window size and compaction point are worked out from the model name and your settings. Claude Code's `/autocompact` saves the window as `modelSettings.<model>.autoCompactWindow` in `settings.json`, where `auto` means the model's full window, and `CLAUDE_CODE_AUTO_COMPACT_WINDOW` overrides it. When an automatic compaction comes earlier than expected, the hook uses that point for that model (kept in `state/learned-claude.json`) until your settings change or the context grows past it without a compaction, so only the first compaction after such a change goes without a nudge. To avoid that first miss, set `soft_tokens` or `claude_window_tokens`.
 - The earlier experiments behind the historical 30% token-volume results used Claude Sonnet 5.5 and GPT-6.1 Terra. In those experiments, the hidden-fact test used small windows; the fill and threshold tests used the full 1M and 475k windows. The separate follow-up Codex study described above measured GPT-6.1 Sol and Terra at 475k usable tokens. These results do not validate other models or smaller full windows; an optimal Claude threshold has not been benchmarked.

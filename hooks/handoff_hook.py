@@ -30,6 +30,7 @@ DEFAULTS = {
     "band_percent": 2,
     "min_band_tokens": 6000,
     "max_bands": 3,
+    "margin_tokens": 12000,
     "max_stop_blocks": 2,
     "max_handoff_bytes": 8192,
     "handoff_dir": ".agent-handoff",
@@ -469,6 +470,15 @@ def prune_states(state_dir):
         pass
 
 
+def nudge_points(soft, hard, band, margin, count):
+    last = max(1, hard - margin)
+    first = min(soft, last)
+    steps = min(count - 1, (last - first) // max(1, band))
+    if steps < 1:
+        return [last] if count > 0 else []
+    return [first + (last - first) * i // steps for i in range(steps + 1)]
+
+
 def main():
     if os.environ.get("BETTER_AUTO_COMPACT", "").lower() in ("0", "off", "false"):
         return 0
@@ -554,7 +564,7 @@ def main():
         base = state.get("armed_len")
         return not (base and len(current) >= base and digest(current[:base]) == state.get("armed_hash"))
 
-    out, fill, hard = None, 0, 0
+    out, fill, hard, late = None, 0, 0, False
     tp = p.get("transcript_path") or ""
     if HARNESS == "claude":
         fill, model, tail_boundary, tail_observed = claude_usage(tp)
@@ -599,9 +609,12 @@ def main():
             state.update(band=0, band_hard=hard)
         soft = int(cfg["soft_tokens"] or min(window * cfg["soft_percent"] / 100, hard * cfg["hard_ratio"]))
         band = max(int(cfg["min_band_tokens"]), int(window * cfg["band_percent"] / 100))
+        margin = int(cfg["margin_tokens"])
+        points = nudge_points(soft, hard, band, margin, int(cfg["max_bands"]))
+        late = abs(hard - fill) < margin // 2
         level = state.get("band", 0)
-        if fill >= soft + band * level and level < int(cfg["max_bands"]):
-            level = min(int(cfg["max_bands"]), max(level + 1, (fill - soft) // band + 1))
+        if level < len(points) and fill >= points[level] and not late:
+            level = max(level + 1, sum(1 for point in points if point <= fill))
             if "seen_len" in state:
                 base = state.get("seen_len"), state.get("seen_hash")
             else:
@@ -631,14 +644,16 @@ def main():
         state.update(pending_recovery=False, recovered=state.get("compactions", 0))
     elif ev in ("UserPromptSubmit", "PostToolUse"):
         big = current is not None and len(current) > int(cfg["max_handoff_bytes"])
-        if not fresh() and not state.get("nudged"):
+        if late:
+            big = big and bool(state.get("oversize"))
+        elif not fresh() and not state.get("nudged"):
             out = ctx(nudge(fill))
             state["nudged"] = True
         elif big and not state.get("oversize"):
             out = ctx(trim(len(current)))
         state["oversize"] = big
     elif ev == "Stop":
-        if not fresh() and state.get("nudged") and not p.get("stop_hook_active") and \
+        if not late and not fresh() and state.get("nudged") and not p.get("stop_hook_active") and \
                 state.get("stop_blocks", 0) < int(cfg["max_stop_blocks"]):
             out = json.dumps({"decision": "block", "reason": nudge(fill) + REPEAT})
             state["stop_blocks"] = state.get("stop_blocks", 0) + 1

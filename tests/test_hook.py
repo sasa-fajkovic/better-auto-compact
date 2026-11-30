@@ -275,7 +275,7 @@ class ClaudeHook(HookCase):
 
     def test_settings_change_rearms_nudges_used_up_under_a_learned_point(self):
         self.learned({"claude-sonnet-5-5": {"tokens": 174000, "expected": 967000}})
-        self.write([cc_assistant(172000)])
+        self.write([cc_assistant(165000)])
         self.assertIn("compact-handoff", self.hook("PostToolUse"))
         with open(self.handoff_path(), "w") as f:
             f.write("x" * 500)
@@ -364,7 +364,7 @@ class ClaudeHook(HookCase):
         self.assertEqual(self.hook("PostToolUse"), "")
         old = time.time() - 5
         os.utime(self.handoff_path(), (old, old))
-        self.write([cc_assistant(71000)])
+        self.write([cc_assistant(503000)])
         self.assertTrue(self.hook("PostToolUse"))
 
     def test_append_does_not_count_as_a_refresh(self):
@@ -372,7 +372,7 @@ class ClaudeHook(HookCase):
         self.hook("PostToolUse")
         put(self.handoff_path(), "# Handoff\n" + "x" * 500)
         self.assertEqual(self.hook("PostToolUse"), "")
-        self.write([cc_assistant(71000)])
+        self.write([cc_assistant(503000)])
         with open(self.handoff_path(), "a") as f:
             f.write("- progress\n")
         self.assertIn("compact-handoff", self.hook("PostToolUse"))
@@ -513,11 +513,12 @@ class ClaudeHook(HookCase):
         self.assertEqual(self.hook("Stop"), "")
 
     def test_big_jump_skips_crossed_bands(self):
-        self.write([cc_assistant(75000)])
+        self.write([cc_assistant(600000)])
         self.assertTrue(self.hook("PostToolUse"))
+        self.assertEqual(json.loads(get(os.path.join(self.base, "state", "claude-s1.json")))["band"], 2)
         with open(self.handoff_path(), "w") as f:
             f.write("x" * 500)
-        self.write([cc_assistant(76000)])
+        self.write([cc_assistant(601000)])
         self.assertEqual(self.hook("PostToolUse"), "")
         self.assertEqual(self.hook("Stop"), "")
 
@@ -723,6 +724,89 @@ class ClaudeThreshold(HookCase):
         self.write([cc_assistant(110000, model="claude-sonnet-4-5")])
         self.assertTrue(self.hook("PostToolUse"))
 
+    def test_last_nudge_comes_within_the_margin_of_the_compaction_point(self):
+        pct = {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "30"}
+        nudged_at = []
+        for fill in range(221000, 294000, 2000):
+            self.write([cc_assistant(fill)])
+            if self.hook("PostToolUse", env=pct):
+                nudged_at.append(fill)
+                put(self.handoff_path(), "# Handoff at %d\n" % fill + "x" * 500)
+        self.assertEqual(len(nudged_at), 3)
+        self.assertGreaterEqual(nudged_at[-1], 294000 - 12000)
+        self.assertLess(nudged_at[-1], 294000 - 6000)
+
+    def test_nudge_points_end_one_margin_before_the_compaction_point(self):
+        spec = importlib.util.spec_from_file_location("handoff_hook", os.path.join(REPO, "hooks", "handoff_hook.py"))
+        hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook)
+        for soft, hard, band, points in ((40500, 54000, 6000, [42000]),
+                                         (100000, 167000, 6000, [100000, 127500, 155000]),
+                                         (220500, 294000, 20000, [220500, 251250, 282000]),
+                                         (500000, 967000, 20000, [500000, 727500, 955000]),
+                                         (50250, 67000, 6000, [55000]),
+                                         (33750, 45000, 6000, [33000])):
+            self.assertEqual(hook.nudge_points(soft, hard, band, 12000, 3), points, hard)
+
+    def test_no_nudge_or_stop_block_right_before_the_compaction_point(self):
+        pct = {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "30"}
+        self.write([cc_assistant(200000)])
+        self.assertEqual(self.hook("PostToolUse", env=pct), "")
+        self.write([cc_assistant(290000)])
+        self.assertEqual(self.hook("PostToolUse", env=pct), "")
+        self.assertEqual(self.hook("UserPromptSubmit", env=pct, prompt="next"), "")
+        self.assertEqual(self.hook("Stop", env=pct), "")
+        self.assertEqual(self.state()["band"], 0)
+
+    def state(self):
+        return json.loads(get(os.path.join(self.base, "state", "claude-s1.json")))
+
+    def test_armed_nudge_is_not_delivered_right_before_the_compaction_point(self):
+        pct = {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "30"}
+        self.write([cc_assistant(283000)])
+        self.assertEqual(self.hook("Stop", env=pct), "")
+        self.assertEqual((self.state()["band"], self.state()["nudged"]), (3, False))
+        self.write([cc_assistant(290000)])
+        self.assertEqual(self.hook("PostToolUse", env=pct), "")
+        self.assertEqual(self.hook("Stop", env=pct), "")
+
+    def test_stop_retry_is_skipped_right_before_the_compaction_point(self):
+        pct = {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "30"}
+        self.write([cc_assistant(283000)])
+        self.assertIn("compact-handoff", self.hook("PostToolUse", env=pct))
+        self.write([cc_assistant(290000)])
+        self.assertEqual(self.hook("Stop", env=pct), "")
+
+    def test_trim_request_waits_until_after_the_compaction(self):
+        pct = {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "30"}
+        os.makedirs(os.path.dirname(self.handoff_path()))
+        put(self.handoff_path(), "x" * 9000)
+        self.write([cc_assistant(290000)])
+        self.assertEqual(self.hook("PostToolUse", env=pct), "")
+        self.boundary()
+        with open(self.transcript, "a") as f:
+            f.write(json.dumps(cc_assistant(30000, ts="2026-01-03T00:00:00Z")) + "\n")
+        self.assertIn("Context was just compacted", self.hook("PostToolUse", env=pct))
+        self.assertIn("over the 8 KB limit", self.hook("PostToolUse", env=pct))
+
+    def test_handoff_shrunk_right_before_the_compaction_point_can_ask_for_a_trim_again(self):
+        pct = {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "30"}
+        os.makedirs(os.path.dirname(self.handoff_path()))
+        put(self.handoff_path(), "x" * 9000)
+        self.write([cc_assistant(200000)])
+        self.assertIn("over the 8 KB limit", self.hook("PostToolUse", env=pct))
+        put(self.handoff_path(), "x" * 1000)
+        self.write([cc_assistant(290000)])
+        self.assertEqual(self.hook("PostToolUse", env=pct), "")
+        put(self.handoff_path(), "x" * 9000)
+        self.write([cc_assistant(200000)])
+        self.assertIn("over the 8 KB limit", self.hook("PostToolUse", env=pct))
+
+    def test_context_far_past_the_expected_compaction_point_still_nudges(self):
+        pct = {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "30"}
+        self.write([cc_assistant(350000)])
+        self.assertIn("compact-handoff", self.hook("PostToolUse", env=pct))
+
 
 class CodexHook(HookCase):
     harness = "codex"
@@ -759,7 +843,7 @@ class CodexHook(HookCase):
             f.write("model_auto_compact_token_limit = 100_000 # mine\n\n[features]\nx = true\n")
         self.write([cx_tokens(70000, window=800000)])
         self.assertEqual(self.hook("PostToolUse"), "")
-        self.write([cx_tokens(76000, window=800000)])
+        self.write([cx_tokens(88000, window=800000)])
         self.assertTrue(self.hook("PostToolUse"))
 
 

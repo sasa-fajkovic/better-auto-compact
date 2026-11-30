@@ -361,7 +361,7 @@ def install_codex(root, args, plan):
     if args.no_threshold:
         plan.say("config.toml: threshold untouched (--no-threshold)")
     elif theirs:
-        plan.say("config.toml: keeping your %s; no thresholds added; the hook nudges at most at 75%% of the "
+        plan.say("config.toml: keeping your %s; no thresholds added; the hook nudges up to 12k tokens before the "
                  "compaction point" % ", ".join(theirs))
     else:
         new = codex_set_own(text, CODEX_KEY, str(pct), manifest, "added_key", plan,

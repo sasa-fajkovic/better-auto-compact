@@ -573,6 +573,76 @@ class CodexInstall(InstallCase):
         put(os.path.join(self.codex, "models_cache.json"), json.dumps(
             {"models": [dict({"slug": slug, "context_window": window, "effective_context_window_percent": pct}, **extra)]}))
 
+    def test_body_tokens_set_the_prefix_scope_and_are_removed_again(self):
+        self.cache()
+        toml = 'model = "m"\n\n[features]\nhooks = true\n'
+        path = os.path.join(self.codex, "config.toml")
+        put(path, toml)
+        self.run_install("install", "--codex")
+        self.run_install("install", "--codex", "--codex-body-tokens", "100000")
+        self.run_install("install", "--codex")
+        self.assertEqual({k: install.toml_get_top(get(path), k) for k, _ in install.CODEX_OWN},
+                         {install.CODEX_KEY: "75", install.LIMIT_KEY: "100000",
+                          install.SCOPE_KEY: "body_after_prefix"})
+        self.run_install("install", "--codex", "--codex-body-tokens", "0")
+        self.assertEqual({k: install.toml_get_top(get(path), k) for k, _ in install.CODEX_OWN},
+                         {install.CODEX_KEY: "40", install.LIMIT_KEY: "190000", install.SCOPE_KEY: None})
+        self.run_install("install", "--codex", "--codex-body-tokens", "100000")
+        self.run_install("uninstall", "--codex")
+        self.assertEqual(get(path), toml)
+
+    def test_body_limit_is_dropped_when_turned_off_without_a_known_window(self):
+        path = os.path.join(self.codex, "config.toml")
+        put(path, 'model = "m"\n')
+        self.run_install("install", "--codex", "--codex-body-tokens", "100000")
+        self.run_install("install", "--codex", "--codex-compact-percent", "60")
+        self.assertEqual({k: install.toml_get_top(get(path), k) for k, _ in install.CODEX_OWN},
+                         {install.CODEX_KEY: "60", install.LIMIT_KEY: None, install.SCOPE_KEY: None})
+
+    def test_body_tokens_without_tomllib(self):
+        with mock.patch.dict(sys.modules, {"tomllib": None}):
+            self.test_body_tokens_set_the_prefix_scope_and_are_removed_again()
+
+    def test_body_tokens_are_written_again_after_the_config_was_replaced(self):
+        self.cache()
+        path = os.path.join(self.codex, "config.toml")
+        put(path, 'model = "m"\n')
+        self.run_install("install", "--codex", "--codex-body-tokens", "100000")
+        written = get(path)
+        put(path, 'model = "m"\n')
+        self.run_install("install", "--codex")
+        self.assertEqual(get(path), written)
+
+    def test_body_tokens_are_turned_off_when_the_scope_line_has_a_comment(self):
+        self.cache()
+        path = os.path.join(self.codex, "config.toml")
+        put(path, 'model = "m"\n')
+        self.run_install("install", "--codex", "--codex-body-tokens", "100000")
+        put(path, get(path).replace('"body_after_prefix"', '"body_after_prefix" # start'))
+        out = self.run_install("install", "--codex", "--codex-compact-percent", "40")
+        self.assertIn("remove model_auto_compact_token_limit_scope", out)
+        self.assertEqual({k: install.toml_get_top(get(path), k) for k, _ in install.CODEX_OWN},
+                         {install.CODEX_KEY: "40", install.LIMIT_KEY: "190000", install.SCOPE_KEY: None})
+
+    def test_body_tokens_stay_owned_when_the_config_could_not_be_edited(self):
+        self.cache()
+        path = os.path.join(self.codex, "config.toml")
+        put(path, 'model = "m"\n')
+        self.run_install("install", "--codex", "--codex-body-tokens", "100000")
+        written = get(path)
+        with mock.patch.object(install, "toml_checked", return_value=None):
+            self.run_install("install", "--codex", "--codex-body-tokens", "0")
+        self.assertEqual(get(path), written)
+        self.run_install("install", "--codex")
+        self.assertEqual({k: install.toml_get_top(get(path), k) for k, _ in install.CODEX_OWN},
+                         {install.CODEX_KEY: "40", install.LIMIT_KEY: "190000", install.SCOPE_KEY: None})
+
+    def test_users_own_scope_blocks_body_tokens(self):
+        path = os.path.join(self.codex, "config.toml")
+        put(path, 'model_auto_compact_token_limit_scope = "total"\n')
+        self.run_install("install", "--codex", "--codex-body-tokens", "100000")
+        self.assertEqual(get(path), 'model_auto_compact_token_limit_scope = "total"\n')
+
     def test_token_limit_from_model_window(self):
         self.cache()
         toml = 'model = "m"\n\n[features]\nhooks = true\n'

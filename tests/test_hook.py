@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -30,14 +31,21 @@ def cc_user(text, ts="2026-01-01T00:00:05Z"):
     return {"type": "user", "timestamp": ts, "message": {"role": "user", "content": text}}
 
 
-def cx_tokens(tokens, window=400000):
-    return {"type": "event_msg", "payload": {"type": "token_count", "info": {
-        "last_token_usage": {"total_tokens": tokens}, "model_context_window": window}}}
+def cx_tokens(tokens, window=400000, sent=0, ts="2026-01-01T00:00:10.000Z"):
+    return {"type": "event_msg", "timestamp": ts, "payload": {"type": "token_count", "info": {
+        "last_token_usage": {"input_tokens": sent, "total_tokens": tokens}, "model_context_window": window}}}
 
 
 def cx_user(text):
     return {"type": "response_item", "payload": {"type": "message", "role": "user",
                                                  "content": [{"type": "input_text", "text": text}]}}
+
+
+def load_hook():
+    spec = importlib.util.spec_from_file_location("handoff_hook", os.path.join(REPO, "hooks", "handoff_hook.py"))
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    return hook
 
 
 class HookCase(unittest.TestCase):
@@ -220,7 +228,7 @@ class ClaudeHook(HookCase):
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         with open(self.transcript, "a") as f:
             f.write(self.boundary_line(now, 180000))
-            f.write(json.dumps(cc_assistant(140000, ts=now)) + "\n")
+            f.write(json.dumps(cc_assistant(155000, ts=now)) + "\n")
         self.hook("SessionStart", source="compact")
         self.hook("PostToolUse")
         self.assertIn("compact-handoff", self.hook("PostToolUse"))
@@ -364,7 +372,7 @@ class ClaudeHook(HookCase):
         self.assertEqual(self.hook("PostToolUse"), "")
         old = time.time() - 5
         os.utime(self.handoff_path(), (old, old))
-        self.write([cc_assistant(503000)])
+        self.write([cc_assistant(943000)])
         self.assertTrue(self.hook("PostToolUse"))
 
     def test_append_does_not_count_as_a_refresh(self):
@@ -372,7 +380,7 @@ class ClaudeHook(HookCase):
         self.hook("PostToolUse")
         put(self.handoff_path(), "# Handoff\n" + "x" * 500)
         self.assertEqual(self.hook("PostToolUse"), "")
-        self.write([cc_assistant(503000)])
+        self.write([cc_assistant(943000)])
         with open(self.handoff_path(), "a") as f:
             f.write("- progress\n")
         self.assertIn("compact-handoff", self.hook("PostToolUse"))
@@ -515,7 +523,7 @@ class ClaudeHook(HookCase):
     def test_big_jump_skips_crossed_bands(self):
         self.write([cc_assistant(600000)])
         self.assertTrue(self.hook("PostToolUse"))
-        self.assertEqual(json.loads(get(os.path.join(self.base, "state", "claude-s1.json")))["band"], 2)
+        self.assertEqual(json.loads(get(os.path.join(self.base, "state", "claude-s1.json")))["band"], 1)
         with open(self.handoff_path(), "w") as f:
             f.write("x" * 500)
         self.write([cc_assistant(601000)])
@@ -706,7 +714,7 @@ class ClaudeThreshold(HookCase):
             json.dump({"autoCompactWindow": 100000, "env": {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "60"}}, f)
         self.write([cc_assistant(34000)])
         self.assertEqual(self.hook("PostToolUse"), "")
-        self.write([cc_assistant(37000)])
+        self.write([cc_assistant(52000)])
         self.assertTrue(self.hook("PostToolUse"))
 
     def test_project_threshold_overrides_user(self):
@@ -732,14 +740,12 @@ class ClaudeThreshold(HookCase):
             if self.hook("PostToolUse", env=pct):
                 nudged_at.append(fill)
                 put(self.handoff_path(), "# Handoff at %d\n" % fill + "x" * 500)
-        self.assertEqual(len(nudged_at), 3)
-        self.assertGreaterEqual(nudged_at[-1], 294000 - 12000)
-        self.assertLess(nudged_at[-1], 294000 - 6000)
+        self.assertEqual(len(nudged_at), 2)
+        self.assertGreaterEqual(nudged_at[-1], 294000 - 8000)
+        self.assertLess(nudged_at[-1], 294000 - 2000)
 
     def test_nudge_points_end_one_margin_before_the_compaction_point(self):
-        spec = importlib.util.spec_from_file_location("handoff_hook", os.path.join(REPO, "hooks", "handoff_hook.py"))
-        hook = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(hook)
+        hook = load_hook()
         for soft, hard, band, points in ((40500, 54000, 6000, [42000]),
                                          (100000, 167000, 6000, [100000, 127500, 155000]),
                                          (220500, 294000, 20000, [220500, 251250, 282000]),
@@ -752,7 +758,7 @@ class ClaudeThreshold(HookCase):
         pct = {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "30"}
         self.write([cc_assistant(200000)])
         self.assertEqual(self.hook("PostToolUse", env=pct), "")
-        self.write([cc_assistant(290000)])
+        self.write([cc_assistant(293000)])
         self.assertEqual(self.hook("PostToolUse", env=pct), "")
         self.assertEqual(self.hook("UserPromptSubmit", env=pct, prompt="next"), "")
         self.assertEqual(self.hook("Stop", env=pct), "")
@@ -763,10 +769,10 @@ class ClaudeThreshold(HookCase):
 
     def test_armed_nudge_is_not_delivered_right_before_the_compaction_point(self):
         pct = {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "30"}
-        self.write([cc_assistant(283000)])
+        self.write([cc_assistant(287000)])
         self.assertEqual(self.hook("Stop", env=pct), "")
-        self.assertEqual((self.state()["band"], self.state()["nudged"]), (3, False))
-        self.write([cc_assistant(290000)])
+        self.assertEqual((self.state()["band"], self.state()["nudged"]), (2, False))
+        self.write([cc_assistant(293000)])
         self.assertEqual(self.hook("PostToolUse", env=pct), "")
         self.assertEqual(self.hook("Stop", env=pct), "")
 
@@ -774,14 +780,14 @@ class ClaudeThreshold(HookCase):
         pct = {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "30"}
         self.write([cc_assistant(283000)])
         self.assertIn("compact-handoff", self.hook("PostToolUse", env=pct))
-        self.write([cc_assistant(290000)])
+        self.write([cc_assistant(293000)])
         self.assertEqual(self.hook("Stop", env=pct), "")
 
     def test_trim_request_waits_until_after_the_compaction(self):
         pct = {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "30"}
         os.makedirs(os.path.dirname(self.handoff_path()))
         put(self.handoff_path(), "x" * 9000)
-        self.write([cc_assistant(290000)])
+        self.write([cc_assistant(293000)])
         self.assertEqual(self.hook("PostToolUse", env=pct), "")
         self.boundary()
         with open(self.transcript, "a") as f:
@@ -796,7 +802,7 @@ class ClaudeThreshold(HookCase):
         self.write([cc_assistant(200000)])
         self.assertIn("over the 8 KB limit", self.hook("PostToolUse", env=pct))
         put(self.handoff_path(), "x" * 1000)
-        self.write([cc_assistant(290000)])
+        self.write([cc_assistant(293000)])
         self.assertEqual(self.hook("PostToolUse", env=pct), "")
         put(self.handoff_path(), "x" * 9000)
         self.write([cc_assistant(200000)])
@@ -816,6 +822,7 @@ class CodexHook(HookCase):
                     cx_tokens(60000)])
         out = json.loads(self.hook("PostToolUse"))
         self.assertIn("compact-handoff", out["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("old -> new", out["hookSpecificOutput"]["additionalContext"])
         self.hook("PreCompact", trigger="auto")
         floor = get(os.path.join(self.repo, ".agent-handoff", "s1", "floor.md"))
         self.assertIn("ship build B-1", floor)
@@ -845,6 +852,86 @@ class CodexHook(HookCase):
         self.assertEqual(self.hook("PostToolUse"), "")
         self.write([cx_tokens(88000, window=800000)])
         self.assertTrue(self.hook("PostToolUse"))
+
+    def state(self):
+        return json.loads(get(os.path.join(self.base, "state", "codex-s1.json")))
+
+    def body_scope(self, extra=""):
+        put(os.path.join(self.tmp, "config.toml"), 'model_auto_compact_token_limit = 100000\n'
+            'model_auto_compact_token_limit_scope = "body_after_prefix"\n' + extra)
+        put(os.path.join(self.base, "config.json"), "{}")
+
+    def test_limit_on_top_of_the_prefix(self):
+        self.body_scope()
+        start = [{"type": "session_meta", "payload": {}}, cx_tokens(45000, window=258400, sent=44000)]
+        for fill in range(45000, 107001, 8000):
+            self.write(start + [cx_tokens(fill, window=258400)])
+            self.assertEqual(self.hook("PostToolUse"), "", fill)
+        self.write(start + [cx_tokens(109000, window=258400)])
+        self.assertTrue(self.hook("PostToolUse"))
+        self.assertEqual(self.state()["band_hard"], 144000)
+
+    def test_large_prefix_is_capped_by_the_turn_end_percent_and_the_window(self):
+        hook = load_hook()
+        with mock.patch.dict(os.environ, {"CODEX_HOME": self.tmp}):
+            for extra, points in (("", {0: 100000, 150000: 250000, 158400: 258400, 200000: 258400}),
+                                  ("model_post_turn_compact_threshold_percent = 75\n",
+                                   {44000: 144000, 93800: 193800, 150000: 193800, 200000: 193800})):
+                self.body_scope(extra)
+                self.assertEqual({prefix: hook.codex_hard(258400, prefix) for prefix in points}, points)
+
+    def test_estimate_after_a_compaction_counts_as_the_prefix(self):
+        self.body_scope()
+        self.write([cx_tokens(180000, window=258400, sent=179000), {"type": "compacted", "payload": {}},
+                    cx_tokens(90000, window=258400)])
+        self.assertEqual(self.hook("UserPromptSubmit", prompt="next"), "")
+        self.assertEqual((self.state()["band_hard"], self.state()["band"]), (190000, 0))
+
+    def test_prefix_starts_over_when_a_session_is_resumed(self):
+        for source in ("resume", "fork"):
+            with self.subTest(source=source):
+                self.body_scope()
+                before = [{"type": "session_meta", "payload": {}}, cx_tokens(45000, window=258400, sent=44000),
+                          cx_tokens(90000, window=258400, sent=89000)]
+                self.write(before)
+                self.hook("PostToolUse")
+                self.assertEqual(self.state()["band_hard"], 144000)
+                self.hook("SessionStart", source=source)
+                self.hook("UserPromptSubmit", prompt="next")
+                self.assertEqual(self.state()["band_hard"], 190000)
+                self.write(before + [cx_tokens(93000, window=258400, sent=92000, ts="2999-01-01T00:00:00.000Z"),
+                                     cx_tokens(99000, window=258400, sent=98000, ts="2999-01-01T00:00:01.000Z")])
+                self.hook("PostToolUse")
+                self.assertEqual(self.state()["band_hard"], 192000)
+                shutil.rmtree(os.path.join(self.base, "state"))
+
+    def test_first_context_load_is_not_recent_growth(self):
+        self.body_scope()
+        self.hook("UserPromptSubmit", prompt="hi")
+        self.write([cx_tokens(45000, window=258400, sent=44000)])
+        self.hook("PostToolUse")
+        self.write([cx_tokens(48000, window=258400, sent=47000)])
+        self.hook("PostToolUse")
+        self.assertEqual(self.state()["steps"], [3000])
+
+    def test_configured_margin_above_the_growth_cap_is_kept(self):
+        put(os.path.join(self.tmp, "config.toml"), "model_auto_compact_token_limit = 100000\n")
+        put(os.path.join(self.base, "config.json"), json.dumps({"margin_tokens": 30000}))
+        self.write([cx_tokens(71000, window=258400)])
+        self.assertTrue(self.hook("PostToolUse"))
+
+    def test_last_nudge_allows_for_recent_growth(self):
+        put(os.path.join(self.tmp, "config.toml"), "model_auto_compact_token_limit = 100000\n")
+        put(os.path.join(self.base, "config.json"), "{}")
+        nudged_at = []
+        for fill in (60000, 76000, 84000):
+            self.write([cx_tokens(fill, window=258400)])
+            if self.hook("PostToolUse"):
+                nudged_at.append(fill)
+                path = os.path.join(self.repo, ".agent-handoff", "s1", "HANDOFF.md")
+                put(path, "# Handoff at %d\n" % fill + "x" * 500)
+                os.utime(path, (time.time() - 5,) * 2)
+        self.assertEqual(nudged_at, [76000, 84000])
 
 
 if __name__ == "__main__":

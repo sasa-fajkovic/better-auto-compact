@@ -242,7 +242,7 @@ With the earlier schedule the nudges stopped after the third. On that window the
 | Tokens a refresh adds until the handoff is written (205 refreshes) | 3.8k | 5.4k | 8.4k | 14.1k |
 | Context growth between two replies, within 40k tokens of the compaction | 0.9k | 1.7k | 3.2k | 4.1k |
 
-The schedule now ends 12,000 tokens before the compaction point, so a 90th-percentile refresh still fits after a 90th-percentile step. Up to three nudges are spread evenly from the first one to that point, never closer than 2% of the window (at least 6,000 tokens):
+The schedule was then changed to end 12,000 tokens before the compaction point, so a 90th-percentile refresh still fits after a 90th-percentile step. Up to three nudges were spread evenly from the first one to that point, never closer than 2% of the window (at least 6,000 tokens). It has since become at most two nudges, the last one 8,000 to 25,000 tokens before the compaction point depending on recent growth, with no rewrite asked for in the last 2,000; the numbers below describe the three-nudge version:
 
 | Window, compaction point | Nudges at | Count |
 |---|---|---|

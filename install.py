@@ -19,6 +19,10 @@ CLAUDE_PCT = "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"
 CLAUDE_WINDOW = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
 CODEX_KEY = "model_post_turn_compact_threshold_percent"
 LIMIT_KEY = "model_auto_compact_token_limit"
+SCOPE_KEY = "model_auto_compact_token_limit_scope"
+SCOPE_BODY = "body_after_prefix"
+BODY_TURN_END_PERCENT = 75
+CODEX_OWN = ((CODEX_KEY, "added_key"), (LIMIT_KEY, "added_limit"), (SCOPE_KEY, "added_scope"))
 DEFAULT_CLAUDE_PERCENT = 30
 DEFAULT_CODEX_PERCENT = 40
 
@@ -264,6 +268,11 @@ def uninstall_claude(root, plan):
     remove_tree(base, plan, True)
 
 
+def toml_plain(value):
+    m = re.fullmatch(r"""(["'])([^"'\\]*)\1\s*(#.*)?""", str(value).strip())
+    return m.group(2) if m else str(value)
+
+
 def toml_checked(old, new, key, value):
     try:
         import tomllib
@@ -274,28 +283,28 @@ def toml_checked(old, new, key, value):
         before.pop(key, None)
         got = after.pop(key, None)
         same = {k: v[1] for k, v in before.items()} == {k: v[1] for k, v in after.items()}
-        return new if same and (got[1] if got else None) == value else None
+        return new if same and (toml_plain(got[1]) if got else None) == value else None
     try:
         before, after = tomllib.loads(old), tomllib.loads(new)
     except ValueError:
         return None
     before.pop(key, None)
     got = after.pop(key, None)
-    return new if after == before and got == (None if value is None else int(value)) else None
+    return new if after == before and got == (int(value) if str(value).isdigit() else value) else None
 
 
 def toml_set_top(text, key, value):
-    return toml_checked(text, "%s = %s\n" % (key, value) + text, key, value)
+    return toml_checked(text, "%s = %s\n" % (key, value if value.isdigit() else json.dumps(value)) + text, key, value)
 
 
 def toml_get_top(text, key):
     value = handoff_hook.toml_top(text).get(key)
-    return None if value is None else str(value)
+    return None if value is None else toml_plain(value)
 
 
 def toml_del_top(text, key, value):
     entry = handoff_hook.toml_scan(text)[0].get(key)
-    if not entry or str(handoff_hook.toml_int(entry[1])) != str(value):
+    if not entry or str(value) not in (str(handoff_hook.toml_int(entry[1])), toml_plain(entry[1])):
         return text
     lines = text.splitlines(True)
     del lines[entry[0]]
@@ -354,16 +363,37 @@ def install_codex(root, args, plan):
     save_json(hooks_path, hooks, plan)
     config_path = os.path.join(root, "config.toml")
     text = read_text(config_path) if os.path.exists(config_path) else ""
-    found = {key: toml_get_top(text, key) for key in (CODEX_KEY, LIMIT_KEY)}
-    theirs = ["%s = %s" % (key, found[key]) for key, own in ((CODEX_KEY, "added_key"), (LIMIT_KEY, "added_limit"))
+    found = {key: toml_get_top(text, key) for key, _ in CODEX_OWN}
+    theirs = ["%s = %s" % (key, found[key]) for key, own in CODEX_OWN
               if found[key] is not None and found[key] != manifest.get(own)]
+    body = manifest.get("body_tokens") if args.codex_body_tokens is None else args.codex_body_tokens
+    if args.codex_compact_percent is not None and args.codex_body_tokens is None:
+        body = None
+    manifest["body_tokens"] = body or None
     pct = manifest["percent"] = compact_percent(args, manifest, "codex")
     if args.no_threshold:
         plan.say("config.toml: threshold untouched (--no-threshold)")
     elif theirs:
-        plan.say("config.toml: keeping your %s; no thresholds added; the hook nudges up to 12k tokens before the "
+        plan.say("config.toml: keeping your %s; no thresholds added; the hook nudges up to 8k tokens before the "
                  "compaction point" % ", ".join(theirs))
+    elif body:
+        new = codex_set_own(text, CODEX_KEY, str(BODY_TURN_END_PERCENT), manifest, "added_key", plan,
+                            "compaction after a turn ends past %s%% of the window" % BODY_TURN_END_PERCENT)
+        new = codex_set_own(new, LIMIT_KEY, str(body), manifest, "added_limit", plan,
+                            "compaction after this many tokens on top of the context's fixed start")
+        new = codex_set_own(new, SCOPE_KEY, SCOPE_BODY, manifest, "added_scope", plan, "needs Codex 0.179 or newer")
+        if new != text:
+            save_text(config_path, new, plan)
     else:
+        before = text
+        if manifest.get("added_scope"):
+            for key, own in CODEX_OWN[1:]:
+                rest = toml_del_top(text, key, manifest[own]) if manifest.get(own) else text
+                if rest is None:
+                    continue
+                if rest != text:
+                    plan.say("config.toml: remove %s" % key)
+                text, found[key], manifest[own] = rest, None, None
         new = codex_set_own(text, CODEX_KEY, str(pct), manifest, "added_key", plan,
                             "compaction after a turn ends past %s%% of the window" % pct)
         model, window = codex_window(root, text)
@@ -378,7 +408,7 @@ def install_codex(root, args, plan):
             plan.say("note: window of model %s unknown, so no %s added; for one long turn (an orchestrator, for "
                      "example) set it to about %s%% of the window, or set `model` and rerun after starting codex once"
                      % (model or "(not set)", LIMIT_KEY, pct))
-        if new != text:
+        if new != before:
             save_text(config_path, new, plan)
     manifest.update(harness="codex", hooks=hooks_path, skill=skill_dir, installed_at=int(time.time()))
     write_json(os.path.join(base, "manifest.json"), manifest, plan)
@@ -396,8 +426,7 @@ def uninstall_codex(root, plan):
         plan.say("hooks.json: remove hooks %s" % (", ".join(removed) or "(none found)"))
         save_json(hooks_path, hooks, plan)
     config_path = os.path.join(root, "config.toml")
-    owned = [(key, manifest[own]) for key, own in ((CODEX_KEY, "added_key"), (LIMIT_KEY, "added_limit"))
-             if manifest.get(own)]
+    owned = [(key, manifest[own]) for key, own in CODEX_OWN if manifest.get(own)]
     if owned and os.path.exists(config_path):
         text = new = read_text(config_path)
         for key, value in owned:
@@ -444,6 +473,8 @@ def main(argv=None):
                     help="Claude Code compaction percentage (last Claude install, otherwise %d)" % DEFAULT_CLAUDE_PERCENT)
     ap.add_argument("--codex-compact-percent", type=int,
                     help="Codex compaction percentage (last Codex install, otherwise %d)" % DEFAULT_CODEX_PERCENT)
+    ap.add_argument("--codex-body-tokens", type=int,
+                    help="Codex: compact after N tokens on top of the fixed start of the context (0.179+; 0 turns it off)")
     ap.add_argument("--no-threshold", action="store_true", help="leave the harness compaction thresholds alone")
     ap.add_argument("--force", action="store_true", help="replace an existing skill with the same name")
     ap.add_argument("--dry-run", action="store_true")
@@ -453,6 +484,8 @@ def main(argv=None):
         value = getattr(args, option)
         if value is not None and not 10 <= value <= 95:
             raise SystemExit("--%s must be between 10 and 95" % option.replace("_", "-"))
+    if args.codex_body_tokens and args.codex_body_tokens < 20000:
+        raise SystemExit("--codex-body-tokens must be 0 or at least 20000")
     targets = [t for t, flag in (("claude", args.claude), ("codex", args.codex)) if flag] or ["claude", "codex"]
     if args.action == "status":
         status(args.claude_dir, args.codex_home)

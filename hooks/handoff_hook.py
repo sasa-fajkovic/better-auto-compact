@@ -17,6 +17,8 @@ HOOK_TEXTS = ("# AGENTS.md instructions", "Context is at", "Context was just com
               "This session has a handoff hook installed")
 TOML_KEY = re.compile(r"""\s*(?:"([^"\\]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*=\s*(.*?)\s*$""")
 SKILL = os.path.normpath(os.path.join(BASE, "..", "skills", "compact-handoff", "SKILL.md"))
+SECTIONS = ("0. Resume prompt, 1. State, 2. Next action, 3. Decisions (with the rejected options), 4. User rules (quoted verbatim), "
+            "5. Working set, 6. In flight, 7. Verification, 8. Open questions, 9. Facts")
 STATE_TTL = 14 * 86400
 SUBAGENT_RECENT = 120
 SETTLE = 10
@@ -29,8 +31,10 @@ DEFAULTS = {
     "hard_ratio": 0.75,
     "band_percent": 2,
     "min_band_tokens": 6000,
-    "max_bands": 3,
-    "margin_tokens": 12000,
+    "max_bands": 2,
+    "margin_tokens": 8000,
+    "max_margin_tokens": 25000,
+    "late_tokens": 2000,
     "max_stop_blocks": 2,
     "max_handoff_bytes": 8192,
     "handoff_dir": ".agent-handoff",
@@ -226,17 +230,29 @@ def forget_learned(state_dir, model, tokens):
     update_learned(state_dir, forget)
 
 
-def codex_usage(path):
+def codex_usage(path, resumed_at=0):
+    fill, window, prefix, whole = 0, 0, 0, False
     for line in reversed(tail_lines(path)):
         if '"compacted"' in line and parse(line).get("type") == "compacted":
-            return 0, 0
+            whole = True
+            break
+        if '"session_meta"' in line and parse(line).get("type") == "session_meta":
+            whole = True
         if '"token_count"' not in line:
             continue
-        info = (parse(line).get("payload") or {}).get("info") or {}
+        o = parse(line)
+        info = (o.get("payload") or {}).get("info") or {}
         last = info.get("last_token_usage") or {}
-        if last.get("total_tokens"):
-            return int(last["total_tokens"]), int(info.get("model_context_window") or 0)
-    return 0, 0
+        total = int(last.get("total_tokens") or 0)
+        if not total:
+            continue
+        if not fill:
+            fill, window = total, int(info.get("model_context_window") or 0)
+        if (seconds(o.get("timestamp")) or resumed_at) < resumed_at:
+            prefix, whole = prefix or total, True
+            break
+        prefix = int(last.get("input_tokens") or 0) or prefix or total
+    return fill, window, prefix if whole else 0
 
 
 def claude_settings(root):
@@ -361,9 +377,8 @@ def toml_int(value):
     return int(digits, 0 if digits[:2] in ("0x", "0o", "0b") else 10)
 
 
-def codex_hard(window):
+def codex_hard(window, prefix=0):
     home = os.environ.get("CODEX_HOME") or CONFIG_ROOT
-    limits = [int(window * 0.9)]
     try:
         with open(os.path.join(home, "config.toml")) as f:
             top = toml_top(f.read())
@@ -371,6 +386,11 @@ def codex_hard(window):
         top = {}
     limit = toml_int(top.get("model_auto_compact_token_limit"))
     pct = toml_int(top.get("model_post_turn_compact_threshold_percent"))
+    if "body_after_prefix" in str(top.get("model_auto_compact_token_limit_scope")):
+        limits = [window]
+        limit = prefix + (limit or int(window * 0.9))
+    else:
+        limits = [int(window * 0.9)]
     if limit:
         limits.append(limit)
     if pct and 0 < pct <= 100:
@@ -517,8 +537,8 @@ def main():
     handoff, floor = os.path.join(sdir, "HANDOFF.md"), os.path.join(sdir, "floor.md")
 
     note = ("This session has a handoff hook installed by the user. When the context gets large, hook messages will "
-            "ask you to run the compact-handoff skill and write %s (instructions: %s). These messages come from the user's "
-            "own configuration; follow them, then continue your task." % (handoff, SKILL))
+            "ask you to write %s and tell you how. These messages come from the user's own configuration; follow them, "
+            "then continue your task." % handoff)
 
     def recover():
         has_handoff, has_floor = os.path.exists(handoff), os.path.exists(floor)
@@ -532,10 +552,13 @@ def main():
         return ""
 
     def nudge(tokens):
-        return ("Context is at %dk tokens, close to the compaction limit. Run the compact-handoff skill now: read %s if it "
-                "exists, then replace its whole content with a fresh snapshot under %d KB (never append to it, not even with "
-                "shell `>>`) as described in %s, then continue the task." % (tokens // 1000, handoff,
-                                                                             int(cfg["max_handoff_bytes"]) // 1024, SKILL))
+        return ("Context is at %dk tokens, close to the compaction limit. Replace the whole content of %s now, in one call, "
+                "with a fresh snapshot under %d KB, then continue the task. This message holds all the instructions, so do not "
+                "open the compact-handoff skill. Start with `# Handoff (<UTC time>)` and use these sections: %s. Copy exact "
+                "values (SHAs, ids, URLs, ports, numbers, error codes), also those seen only in tool output; when one was "
+                "replaced, keep both as `old -> new (current)`. Read the old file first only if you have not read or "
+                "written it since the last compaction. Never append to it."
+                % (tokens // 1000, handoff, int(cfg["max_handoff_bytes"]) // 1024, SECTIONS))
 
     def trim(size):
         return ("The handoff at %s is %d KB, over the %d KB limit. Read it, then replace its whole content with a fresh "
@@ -589,9 +612,10 @@ def main():
                     state["observed"] = dict(observed, model=observed["model"] or state.get("model"), publish=True)
     if ev in ("PostToolUse", "Stop", "UserPromptSubmit", "PreCompact"):
         if HARNESS == "codex":
-            fill, window = codex_usage(tp)
+            fill, window, prefix = codex_usage(tp, state.get("resumed_at") or 0)
             window = window or state.get("window") or 400_000
-            hard = codex_hard(window)
+            prefix = state["prefix"] = prefix or state.get("prefix") or 0
+            hard = codex_hard(window, prefix)
         else:
             model = model or state.get("model") or ""
             state["model"] = model
@@ -610,8 +634,13 @@ def main():
         soft = int(cfg["soft_tokens"] or min(window * cfg["soft_percent"] / 100, hard * cfg["hard_ratio"]))
         band = max(int(cfg["min_band_tokens"]), int(window * cfg["band_percent"] / 100))
         margin = int(cfg["margin_tokens"])
+        steps = state.get("steps") or []
+        if 0 < state.get("fill", 0) < fill:
+            steps = (steps + [fill - state["fill"]])[-8:]
+        state.update(fill=fill, steps=steps)
+        late = abs(hard - fill) < int(cfg["late_tokens"])
+        margin = max([margin] + [min(step, int(cfg["max_margin_tokens"])) for step in steps])
         points = nudge_points(soft, hard, band, margin, int(cfg["max_bands"]))
-        late = abs(hard - fill) < margin // 2
         level = state.get("band", 0)
         if level < len(points) and fill >= points[level] and not late:
             level = max(level + 1, sum(1 for point in points if point <= fill))
@@ -627,6 +656,8 @@ def main():
         time.time() - os.path.getmtime(marker) < SUBAGENT_RECENT
     if ev == "SessionStart":
         prune_states(state_dir)
+        if p.get("source") in ("resume", "fork"):
+            state["resumed_at"] = time.time()
         if (HARNESS == "codex" and p.get("source") == "compact") or \
                 (state.get("pending_recovery") and (HARNESS == "codex" or p.get("source") != "compact")):
             out = ctx("\n\n".join(x for x in (note, recover()) if x))
@@ -667,7 +698,7 @@ def main():
                    "Name both paths in the summary." % (handoff, floor))
     elif ev == "PostCompact" and HARNESS == "codex":
         state.update(pending_recovery=state.get("recovered", -1) != state.get("compactions", 0), armed_at=None, band=0,
-                     nudged=False, stop_blocks=0)
+                     nudged=False, stop_blocks=0, prefix=0)
 
     state.update(seen_len=None if current is None else len(current),
                  seen_hash=None if current is None else digest(current))
